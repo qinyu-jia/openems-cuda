@@ -373,28 +373,28 @@ __global__ void energy_reduce_batch_kernel(BatchState bs, float* out_per_sim)
         return;
     }
 
+    const uint32_t Mx = (s.Nx > 0) ? (s.Nx - 1) : 0;
+    const uint32_t My = (s.Ny > 0) ? (s.Ny - 1) : 0;
+    const uint32_t Mz = (s.Nz > 0) ? (s.Nz - 1) : 0;
     const size_t Njk  = (size_t)s.Ny * s.Nz;
-    const size_t Nijk = (size_t)s.Nx * Njk;
-    const size_t n_total = Nijk * 3;
+    const size_t total_rows = (size_t)Mx * My;
 
     float local_sum = 0.0f;
-    for (size_t idx = threadIdx.x; idx < n_total; idx += blockDim.x)
+    for (size_t row = 0; row < total_rows; ++row)
     {
-        uint32_t n = (uint32_t)(idx / Nijk);
-        size_t rem = idx % Nijk;
-        uint32_t x = (uint32_t)(rem / Njk);
-        size_t rem2 = rem % Njk;
-        uint32_t y = (uint32_t)(rem2 / s.Nz);
-        uint32_t z = (uint32_t)(rem2 % s.Nz);
-
-        if (x >= s.Nx - 1 || y >= s.Ny - 1 || z >= s.Nz - 1)
-            continue;
-
-        float e = s.volt[n][rem];
-        float h = s.curr[n][rem];
-        // __EPS0__ and __MUE0__ are not directly visible here; use literal values
-        // from openEMS constants (epsilon0 = 8.854187817e-12, mu0 = 1.2566370614e-6)
-        local_sum += 8.854187817e-12f * e * e + 1.2566370614e-6f * h * h;
+        uint32_t x = (uint32_t)(row / My);
+        uint32_t y = (uint32_t)(row - (size_t)x * My);
+        size_t base = (size_t)x * Njk + (size_t)y * s.Nz;
+        for (uint32_t z = threadIdx.x; z < Mz; z += blockDim.x)
+        {
+            size_t rem = base + z;
+            #pragma unroll
+            for (int n = 0; n < 3; ++n) {
+                float e = s.volt[n][rem];
+                float h = s.curr[n][rem];
+                local_sum += 8.854187817e-12f * e * e + 1.2566370614e-6f * h * h;
+            }
+        }
     }
 
     // Warp shuffle reduction within block
@@ -909,13 +909,10 @@ bool run_batch_fused_engines(BatchStateHost& bsh,
                 inactive_blocks >= bsh.dev.total_blocks / 4)
             {
                 build_block_map_ragged(bsh, stream);
+                // Only invalidate when block_map actually changed (total_blocks
+                // affects grid dim). Active-flag changes alone are read dynamically.
+                bsh.invalidate_graph();
             }
-            // Active-flag changes don't invalidate the captured graph (the
-            // kernels read bsh.dev.sims[idx].active at run time, and the
-            // device pointer table did not move).  However, a block_map
-            // rebuild does change `total_blocks`, which affects the V/H
-            // launches' grid dim — invalidate to force re-capture.
-            bsh.invalidate_graph();
         }
         auto t_host1 = clk::now();
         if (bsh.timing_enabled) {

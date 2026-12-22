@@ -16,28 +16,30 @@ __global__ void energy_reduction_kernel(
     uint32_t Nx, uint32_t Ny, uint32_t Nz,
     float* __restrict__ out_sum)
 {
-    const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t n_total = (size_t)3 * Nx * Ny * Nz;
+    const uint32_t Mx = (Nx > 0) ? (Nx - 1) : 0;
+    const uint32_t My = (Ny > 0) ? (Ny - 1) : 0;
+    const uint32_t Mz = (Nz > 0) ? (Nz - 1) : 0;
+    const size_t Njk  = (size_t)Ny * Nz;
+    const size_t Nijk = (size_t)Nx * Njk;
+    const size_t total_rows = (size_t)Mx * My;
 
     float local_sum = 0.0f;
-    for (size_t idx = tid; idx < n_total; idx += blockDim.x * gridDim.x)
+    for (size_t row = blockIdx.x; row < total_rows; row += gridDim.x)
     {
-        // Decompose linear index into (n, x, y, z) to match CPU domain.
-        // CPU CalcFastEnergy() skips the last cell in each direction:
-        //   x in [0, Nx-2], y in [0, Ny-2], z in [0, Nz-2]
-        uint32_t n = (uint32_t)(idx / (Nx * Ny * Nz));
-        size_t rem = idx % (Nx * Ny * Nz);
-        uint32_t x = (uint32_t)(rem / (Ny * Nz));
-        rem = rem % (Ny * Nz);
-        uint32_t y = (uint32_t)(rem / Nz);
-        uint32_t z = (uint32_t)(rem % Nz);
-
-        if (x >= Nx - 1 || y >= Ny - 1 || z >= Nz - 1)
-            continue;
-
-        float e = volt[idx];
-        float h = curr[idx];
-        local_sum += __EPS0__ * e * e + __MUE0__ * h * h;
+        uint32_t x = (uint32_t)(row / My);
+        uint32_t y = (uint32_t)(row - (size_t)x * My);
+        size_t base = (size_t)x * Njk + (size_t)y * Nz;
+        for (uint32_t z = threadIdx.x; z < Mz; z += blockDim.x)
+        {
+            size_t p = base + z;
+            #pragma unroll
+            for (int n = 0; n < 3; ++n) {
+                float e = volt[p];
+                float h = curr[p];
+                local_sum += __EPS0__ * e * e + __MUE0__ * h * h;
+                p += Nijk;
+            }
+        }
     }
 
     // Warp shuffle reduction
@@ -45,8 +47,18 @@ __global__ void energy_reduction_kernel(
     for (int offset = warpSize / 2; offset > 0; offset /= 2)
         local_sum += __shfl_down_sync(mask, local_sum, offset);
 
-    if (threadIdx.x % warpSize == 0)
-        atomicAdd(out_sum, local_sum);
+    __shared__ float warp_sums[8];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = local_sum;
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        float bsum = 0.0f;
+        int nwarps = blockDim.x >> 5;
+        for (int w = 0; w < nwarps; ++w) bsum += warp_sums[w];
+        atomicAdd(out_sum, bsum);
+    }
 }
 
 // ── CUDAEnergyMonitor implementation ─────────────────────────────────────────
@@ -82,14 +94,15 @@ void CUDAEnergyMonitor::ComputeEnergy()
     uint32_t Nx = m_eng->GetNx();
     uint32_t Ny = m_eng->GetNy();
     uint32_t Nz = m_eng->GetNz();
-    size_t n_elem = (size_t)3 * Nx * Ny * Nz;
 
     cudaMemsetAsync(d_energy_sum, 0, sizeof(float), m_stream);
 
-    // Launch with enough blocks for full occupancy
-    int block_size = 256;
-    int grid_size = (int)((n_elem + block_size - 1) / block_size);
-    if (grid_size < 64) grid_size = 64;  // ensure enough parallelism
+    // Launch with enough blocks for full occupancy on row-based kernel
+    int block_size = 64;
+    uint32_t Mx = (Nx > 0) ? (Nx - 1) : 0;
+    uint32_t My = (Ny > 0) ? (Ny - 1) : 0;
+    int total_rows = (int)((size_t)Mx * My);
+    int grid_size = (total_rows > 0) ? std::min(total_rows, 256) : 1;
 
     energy_reduction_kernel<<<grid_size, block_size, 0, m_stream>>>(
         m_eng->GetVoltDevPtr(), m_eng->GetCurrDevPtr(),
