@@ -428,6 +428,150 @@ FusedMultiPortMonitor::~FusedMultiPortMonitor()
     cudaFree(d_c_ts_ptrs);
 }
 
+__global__ void port_record_single_d_kernel(
+    const float*        __restrict__ volt,
+    const float*        __restrict__ curr,
+    const unsigned int* __restrict__ entries,
+    size_t n_entries,
+    uint32_t Nx, uint32_t Ny, uint32_t Nz,
+    float* __restrict__ v_ts,
+    float* __restrict__ c_ts,
+    const uint32_t* d_step,
+    uint32_t* d_bump_after)
+{
+    const size_t Njk  = (size_t)Ny * Nz;
+    const size_t Nijk = (size_t)Nx * Njk;
+    float lv = 0.0f;
+    float lc = 0.0f;
+    for (size_t tid = threadIdx.x; tid < n_entries; tid += blockDim.x)
+    {
+        unsigned int i        = entries[6 * tid + 0];
+        unsigned int j        = entries[6 * tid + 1];
+        unsigned int k        = entries[6 * tid + 2];
+        unsigned int comp     = entries[6 * tid + 3];
+        unsigned int sign_pos = entries[6 * tid + 4];
+        unsigned int is_curr  = (entries[6 * tid + 5] >> 16) & 1u;
+        size_t flat = (size_t)comp * Nijk + (size_t)i * Njk + (size_t)j * (size_t)Nz + k;
+        float sign = (sign_pos == 1u) ? 1.0f : -1.0f;
+        if (is_curr) lc += sign * curr[flat];
+        else         lv += sign * volt[flat];
+    }
+    unsigned int mask = 0xFFFFFFFFU;
+    for (int off = warpSize / 2; off > 0; off /= 2) {
+        lv += __shfl_down_sync(mask, lv, off);
+        lc += __shfl_down_sync(mask, lc, off);
+    }
+    __shared__ float sv[8];
+    __shared__ float sc[8];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    int nwarps = blockDim.x >> 5;
+    if (lane == 0) { sv[warp] = lv; sc[warp] = lc; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tv = 0.0f, tc = 0.0f;
+        for (int w = 0; w < nwarps; ++w) { tv += sv[w]; tc += sc[w]; }
+        uint32_t step = *d_step;
+        v_ts[step] = tv;
+        c_ts[step] = tc;
+        if (d_bump_after) *d_bump_after = step + 1u;
+    }
+}
+
+__global__ void port_record_init_d_kernel(
+    float** __restrict__ v_ptrs,
+    float** __restrict__ c_ptrs,
+    int n_ports,
+    const uint32_t* __restrict__ d_step)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n_ports) return;
+    uint32_t step = *d_step;
+    v_ptrs[p][step] = 0.0f;
+    c_ptrs[p][step] = 0.0f;
+}
+
+__global__ void port_record_fused_d_kernel(
+    const float* __restrict__ volt,
+    const float* __restrict__ curr,
+    const unsigned int* __restrict__ entries,
+    size_t n_entries,
+    uint32_t Nx, uint32_t Ny, uint32_t Nz,
+    float** __restrict__ v_ptrs,
+    float** __restrict__ c_ptrs,
+    const uint32_t* __restrict__ d_step)
+{
+    size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= n_entries) return;
+
+    unsigned int i        = entries[6*tid + 0];
+    unsigned int j        = entries[6*tid + 1];
+    unsigned int k        = entries[6*tid + 2];
+    unsigned int comp     = entries[6*tid + 3];
+    unsigned int sign_pos = entries[6*tid + 4];
+    unsigned int packed   = entries[6*tid + 5];
+    unsigned int port_idx = packed & 0xFFFFu;
+    unsigned int is_curr  = (packed >> 16) & 1u;
+
+    const size_t Njk  = (size_t)Ny * Nz;
+    const size_t Nijk = (size_t)Nx * Njk;
+    size_t flat = (size_t)comp * Nijk + (size_t)i * Njk + (size_t)j * (size_t)Nz + k;
+
+    const float val  = is_curr ? curr[flat] : volt[flat];
+    const float sign = (sign_pos == 1u) ? 1.0f : -1.0f;
+    float* tgt = is_curr ? c_ptrs[port_idx] : v_ptrs[port_idx];
+    atomicAdd(tgt + (*d_step), sign * val);
+}
+
+__global__ void bump_counter_kernel(uint32_t* d_counter)
+{
+    *d_counter += 1u;
+}
+
+void FusedMultiPortMonitor::RecordDevice(const uint32_t* d_step, uint32_t* d_bump_after)
+{
+    if (m_n_ports == 0) return;
+
+    if (m_n_ports == 1)
+    {
+        unsigned int block = (m_n_entries <= 32) ? 32u : (m_n_entries <= 128 ? 128u : 256u);
+        port_record_single_d_kernel<<<1, block, 0, m_stream>>>(
+            m_eng->GetVoltDevPtr(), m_eng->GetCurrDevPtr(),
+            d_entries, m_n_entries,
+            m_eng->GetNx(), m_eng->GetNy(), m_eng->GetNz(),
+            m_monitors[0]->GetVoltTSDev(),
+            m_monitors[0]->GetCurrTSDev(),
+            d_step, d_bump_after);
+        return;
+    }
+
+    {
+        unsigned int b = (m_n_ports < 256) ? (unsigned int)m_n_ports : 256u;
+        unsigned int g = (unsigned int)((m_n_ports + b - 1) / b);
+        port_record_init_d_kernel<<<g, b, 0, m_stream>>>(
+            d_v_ts_ptrs, d_c_ts_ptrs, m_n_ports, d_step);
+    }
+    if (m_n_entries > 0)
+    {
+        unsigned int block = 256;
+        unsigned int grid  = (unsigned int)((m_n_entries + block - 1) / block);
+        port_record_fused_d_kernel<<<grid, block, 0, m_stream>>>(
+            m_eng->GetVoltDevPtr(), m_eng->GetCurrDevPtr(),
+            d_entries, m_n_entries,
+            m_eng->GetNx(), m_eng->GetNy(), m_eng->GetNz(),
+            d_v_ts_ptrs, d_c_ts_ptrs, d_step);
+    }
+    if (d_bump_after)
+        bump_counter_kernel<<<1, 1, 0, m_stream>>>(d_bump_after);
+}
+
+void FusedMultiPortMonitor::AdvanceStepHost(size_t n)
+{
+    m_step += n;
+    for (auto* pm : m_monitors)
+        pm->AdvanceSampleCount(n);
+}
+
 void FusedMultiPortMonitor::Record(unsigned int /*numTS*/)
 {
     if (m_n_ports == 0) return;

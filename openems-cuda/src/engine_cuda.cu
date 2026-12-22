@@ -1,4 +1,5 @@
 #include "engine_cuda.h"
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include "FDTD/operator.h"
@@ -352,6 +353,8 @@ void Engine_CUDA::Reset()
 {
     if (m_gpu_id >= 0) cudaSetDevice(m_gpu_id);
 
+    DestroyStepGraph();
+
     delete m_fused_port_mon;
     m_fused_port_mon = nullptr;
 
@@ -447,47 +450,188 @@ bool Engine_CUDA::IterateTS(unsigned int iterTS)
     return true;
 }
 
-bool Engine_CUDA::IterateTS_Async(unsigned int iterTS)
+void Engine_CUDA::DestroyStepGraph()
 {
-    cudaSetDevice(m_gpu_id);
+    if (m_one_step_exec)  { cudaGraphExecDestroy(m_one_step_exec);  m_one_step_exec  = nullptr; }
+    if (m_chunk_exec)     { cudaGraphExecDestroy(m_chunk_exec);     m_chunk_exec     = nullptr; }
+    if (m_one_step_graph) { cudaGraphDestroy(m_one_step_graph);     m_one_step_graph = nullptr; }
+    if (m_chunk_graph)    { cudaGraphDestroy(m_chunk_graph);        m_chunk_graph    = nullptr; }
+    if (d_numTS)          { cudaFree(d_numTS);                      d_numTS          = nullptr; }
+    m_graph_chunk_steps = 0;
+    m_step_graph_ready  = false;
+}
 
-    // Optional per-stage timing. Set ENGINE_CUDA_PROFILE=1 to enable.
-    // Records cudaEvents around each kernel category and accumulates the
-    // elapsed time. Adds a few µs of latency per timestep for the events
-    // themselves — fine for diagnostic runs.
-    const bool prof = std::getenv("ENGINE_CUDA_PROFILE") != nullptr;
-    cudaEvent_t e0=nullptr, e1=nullptr, e2=nullptr, e3=nullptr,
-                e4=nullptr, e5=nullptr, e6=nullptr;
-    float t_v_update=0, t_v_ext=0, t_c_update=0, t_c_ext=0,
-          t_port=0, t_nf=0, t_em=0;
-    if (prof)
-    {
-        cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
-        cudaEventCreate(&e3); cudaEventCreate(&e4); cudaEventCreate(&e5);
-        cudaEventCreate(&e6);
+bool Engine_CUDA::InitStepGraph(unsigned int chunk_steps)
+{
+    if (m_step_graph_ready) return true;
+    if (m_step_graph_failed) return false;
+
+    const char* env_sg = std::getenv("OPENEMS_CUDA_SINGLE_GRAPH");
+    if (env_sg && env_sg[0] == '0') return false;
+    if (std::getenv("ENGINE_CUDA_PROFILE") != nullptr) return false;
+    if (!m_fused_port_mon || m_port_interval != 1 || m_nf2ff || m_ts_callback)
+        return false;
+
+    // Verify all extensions are graph-capturable GPU-native extensions.
+    std::vector<Engine_Ext_CUDA_Exc*> exc_exts;
+    for (auto* ext : m_Eng_exts) {
+        if (dynamic_cast<Engine_Ext_CUDA_PML*>(ext)) continue;
+        if (auto* exc = dynamic_cast<Engine_Ext_CUDA_Exc*>(ext)) {
+            exc_exts.push_back(exc);
+            continue;
+        }
+        if (auto* rlc = dynamic_cast<Engine_Ext_CUDA_LumpedRLC*>(ext)) {
+            if (rlc->GetCount() == 0) continue;
+            return false;
+        }
+        return false;
     }
-    auto add = [&](float& acc, cudaEvent_t a, cudaEvent_t b) {
-        float ms = 0;
-        cudaEventElapsedTime(&ms, a, b);
-        acc += ms;
-    };
 
-    for (unsigned int iter = 0; iter < iterTS; ++iter)
-    {
-        if (prof) cudaEventRecord(e0, m_stream);
+    if (const char* env_u = std::getenv("OPENEMS_CUDA_GRAPH_UNROLL")) {
+        int u = std::atoi(env_u);
+        if (u >= 1 && u <= 100) chunk_steps = (unsigned int)u;
+    }
+    if (chunk_steps < 1) chunk_steps = 1;
+
+    cudaSetDevice(m_gpu_id);
+    if (!d_numTS) {
+        if (cudaMalloc(&d_numTS, sizeof(uint32_t)) != cudaSuccess) {
+            m_step_graph_failed = true;
+            return false;
+        }
+    }
+    uint32_t ts0 = numTS;
+    CUDA_CHECK(cudaMemcpyAsync(d_numTS, &ts0, sizeof(uint32_t), cudaMemcpyHostToDevice, m_stream));
+    CUDA_CHECK(cudaStreamSynchronize(m_stream));
+
+    auto emit_one_step = [&]() {
         DoPreVoltageUpdates();
         UpdateVoltages(0, numLines[0]);
         DoPostVoltageUpdates();
-        if (prof) cudaEventRecord(e1, m_stream);
-        Apply2Voltages();
-        if (prof) cudaEventRecord(e2, m_stream);
+        for (auto* exc : exc_exts)
+            exc->Apply2VoltagesDevice(d_numTS);
 
         DoPreCurrentUpdates();
         UpdateCurrents(0, numLines[0] - 1);
         DoPostCurrentUpdates();
-        if (prof) cudaEventRecord(e3, m_stream);
+        for (auto* exc : exc_exts)
+            exc->Apply2CurrentDevice(d_numTS);
+
+        m_fused_port_mon->RecordDevice(d_numTS, d_numTS);
+    };
+
+    auto capture_n = [&](cudaGraph_t& g, cudaGraphExec_t& exec, unsigned int n) -> cudaError_t {
+        cudaError_t err = cudaStreamBeginCapture(m_stream, cudaStreamCaptureModeThreadLocal);
+        if (err != cudaSuccess) return err;
+        for (unsigned int i = 0; i < n; ++i)
+            emit_one_step();
+        err = cudaStreamEndCapture(m_stream, &g);
+        if (err != cudaSuccess) return err;
+        return cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+    };
+
+    cudaError_t err = capture_n(m_one_step_graph, m_one_step_exec, 1);
+    if (err == cudaSuccess && chunk_steps > 1) {
+        err = capture_n(m_chunk_graph, m_chunk_exec, chunk_steps);
+    }
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[Engine_CUDA] step graph capture failed (%s); falling back\n",
+                cudaGetErrorString(err));
+        DestroyStepGraph();
+        m_step_graph_failed = true;
+        return false;
+    }
+
+    m_graph_chunk_steps = chunk_steps;
+    m_step_graph_ready = true;
+    return true;
+}
+
+bool Engine_CUDA::LaunchStepChunk(unsigned int steps)
+{
+    if (!m_step_graph_ready || steps == 0) return false;
+    unsigned int rem = steps;
+    if (m_chunk_exec && m_graph_chunk_steps > 1) {
+        while (rem >= m_graph_chunk_steps) {
+            CUDA_CHECK(cudaGraphLaunch(m_chunk_exec, m_stream));
+            rem -= m_graph_chunk_steps;
+        }
+    }
+    while (rem > 0) {
+        CUDA_CHECK(cudaGraphLaunch(m_one_step_exec, m_stream));
+        --rem;
+    }
+    numTS += steps;
+    if (m_fused_port_mon)
+        m_fused_port_mon->AdvanceStepHost(steps);
+    return true;
+}
+
+bool Engine_CUDA::IterateTS_Async(unsigned int iterTS)
+{
+    cudaSetDevice(m_gpu_id);
+
+    const bool prof = std::getenv("ENGINE_CUDA_PROFILE") != nullptr;
+    if (!prof && InitStepGraph(100)) {
+        const unsigned int check_interval =
+            m_energy_monitor ? m_energy_monitor->GetCheckInterval() : m_graph_chunk_steps;
+        unsigned int done = 0;
+        while (done < iterTS) {
+            unsigned int do_steps = std::min(check_interval, iterTS - done);
+            LaunchStepChunk(do_steps);
+            done += do_steps;
+            if (m_energy_monitor && m_energy_monitor->CheckConvergence(numTS))
+                break;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(m_stream));
+        DestroyStepGraph();
+        return true;
+    }
+
+    constexpr int kProfStages = 10;
+    cudaEvent_t ev[kProfStages + 1] = {};
+    double t_acc[kProfStages] = {};
+    int prof_ok[kProfStages] = {};
+    double t_energy_wall_ms = 0.0;
+    int n_energy_checks = 0;
+    if (prof)
+    {
+        std::cout << "[Engine_CUDA prof] grid=" << numLines[0] << "x" << numLines[1] << "x" << numLines[2]
+                  << " exts=" << m_Eng_exts.size() << ":";
+        for (auto* ext : m_Eng_exts)
+            std::cout << " [" << ext->GetExtensionName() << "]";
+        std::cout << "\n";
+        for (int i = 0; i <= kProfStages; ++i)
+            cudaEventCreate(&ev[i]);
+    }
+    auto add_ev = [&](int idx) {
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, ev[idx], ev[idx + 1]) == cudaSuccess) {
+            t_acc[idx] += ms;
+            ++prof_ok[idx];
+        }
+    };
+
+    for (unsigned int iter = 0; iter < iterTS; ++iter)
+    {
+        if (prof) cudaEventRecord(ev[0], m_stream);
+        DoPreVoltageUpdates();
+        if (prof) cudaEventRecord(ev[1], m_stream);
+        UpdateVoltages(0, numLines[0]);
+        if (prof) cudaEventRecord(ev[2], m_stream);
+        DoPostVoltageUpdates();
+        if (prof) cudaEventRecord(ev[3], m_stream);
+        Apply2Voltages();
+        if (prof) cudaEventRecord(ev[4], m_stream);
+
+        DoPreCurrentUpdates();
+        if (prof) cudaEventRecord(ev[5], m_stream);
+        UpdateCurrents(0, numLines[0] - 1);
+        if (prof) cudaEventRecord(ev[6], m_stream);
+        DoPostCurrentUpdates();
+        if (prof) cudaEventRecord(ev[7], m_stream);
         Apply2Current();
-        if (prof) cudaEventRecord(e4, m_stream);
+        if (prof) cudaEventRecord(ev[8], m_stream);
 
         ++numTS;
 
@@ -499,30 +643,31 @@ bool Engine_CUDA::IterateTS_Async(unsigned int iterTS)
                     pm->Record(numTS);
             }
         }
-        if (prof) cudaEventRecord(e5, m_stream);
+        if (prof) cudaEventRecord(ev[9], m_stream);
 
         if (m_nf2ff && (numTS % m_nf2ff_interval == 0))
             m_nf2ff->AccumulateFields(numTS);
-        if (prof) cudaEventRecord(e6, m_stream);
+        if (prof) cudaEventRecord(ev[10], m_stream);
 
         if (m_ts_callback && (numTS % m_ts_callback_interval == 0))
             m_ts_callback(numTS);
 
         bool converged = false;
-        if (m_energy_monitor && m_energy_monitor->CheckConvergence(numTS))
-            converged = true;
+        if (m_energy_monitor) {
+            if (prof) {
+                auto te0 = std::chrono::steady_clock::now();
+                converged = m_energy_monitor->CheckConvergence(numTS);
+                auto te1 = std::chrono::steady_clock::now();
+                double dms = std::chrono::duration<double, std::milli>(te1 - te0).count();
+                if (dms > 0.05) { t_energy_wall_ms += dms; ++n_energy_checks; }
+            } else {
+                converged = m_energy_monitor->CheckConvergence(numTS);
+            }
+        }
 
         if (prof) {
-            // CheckConvergence already syncs the stream internally, so
-            // the events are guaranteed valid by here. Synchronize the
-            // last event explicitly for the no-energy-monitor case.
-            if (!m_energy_monitor) cudaEventSynchronize(e6);
-            add(t_v_update, e0, e1);
-            add(t_v_ext,    e1, e2);
-            add(t_c_update, e2, e3);
-            add(t_c_ext,    e3, e4);
-            add(t_port,     e4, e5);
-            add(t_nf,       e5, e6);
+            cudaEventSynchronize(ev[kProfStages]);
+            for (int s = 0; s < kProfStages; ++s) add_ev(s);
         }
 
         if (converged) break;
@@ -530,16 +675,23 @@ bool Engine_CUDA::IterateTS_Async(unsigned int iterTS)
 
     if (prof)
     {
-        std::cout << "[Engine_CUDA] " << numTS << " timesteps:"
-                  << "  V_update="    << t_v_update << " ms"
-                  << "  V_ext="       << t_v_ext    << " ms"
-                  << "  C_update="    << t_c_update << " ms"
-                  << "  C_ext="       << t_c_ext    << " ms"
-                  << "  port="        << t_port     << " ms"
-                  << "  nf2ff_acc="   << t_nf       << " ms\n";
-        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
-        cudaEventDestroy(e3); cudaEventDestroy(e4); cudaEventDestroy(e5);
-        cudaEventDestroy(e6);
+        const char* names[kProfStages] = {
+            "PreV_PML", "Yee_V", "PostV_PML", "Exc_V",
+            "PreC_PML", "Yee_C", "PostC_PML", "Exc_C",
+            "Port", "NF2FF"
+        };
+        double sum_ms = 0.0;
+        std::cout << "[Engine_CUDA prof] " << numTS << " steps (valid=" << prof_ok[0] << "):\n";
+        for (int s = 0; s < kProfStages; ++s) {
+            std::cout << "  " << names[s] << "=" << t_acc[s] << " ms ("
+                      << (prof_ok[s] ? (t_acc[s] * 1000.0 / prof_ok[s]) : 0.0) << " us/step)\n";
+            sum_ms += t_acc[s];
+        }
+        std::cout << "  SUM_GPU_STAGES=" << sum_ms << " ms (" << (sum_ms * 1000.0 / numTS)
+                  << " us/step), energy_checks=" << n_energy_checks
+                  << " (" << t_energy_wall_ms << " ms)\n";
+        for (int i = 0; i <= kProfStages; ++i)
+            cudaEventDestroy(ev[i]);
     }
 
     return true;

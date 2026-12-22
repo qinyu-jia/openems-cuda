@@ -31,6 +31,10 @@ public:
     // Called each timestep after the Yee current update
     virtual void Apply2Current() override;
 
+    // Graph-capturable variants that read numTS from device memory.
+    void Apply2VoltagesDevice(const uint32_t* d_numTS);
+    void Apply2CurrentDevice(const uint32_t* d_numTS);
+
     virtual std::string GetExtensionName() const override
     { return "CUDA Excitation Extension"; }
 

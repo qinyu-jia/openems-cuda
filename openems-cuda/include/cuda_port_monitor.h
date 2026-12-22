@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <cuda_runtime.h>
 #include <vector>
 
@@ -105,7 +106,12 @@ public:
     ~FusedMultiPortMonitor();
 
     void Record(unsigned int numTS);
+    // Graph-capturable recording reading sample index from *d_step.
+    // If d_bump_after is non-null, writes (*d_bump_after) = (*d_step) + 1.
+    void RecordDevice(const uint32_t* d_step, uint32_t* d_bump_after = nullptr);
+    void AdvanceStepHost(size_t n);
     void SetStream(cudaStream_t s) { m_stream = s; }
+    int  GetNumPorts() const { return m_n_ports; }
 
 private:
     Engine_CUDA* m_eng;

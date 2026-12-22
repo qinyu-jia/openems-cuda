@@ -47,6 +47,14 @@ public:
     // The caller MUST cudaStreamSynchronize(m_stream) before reading results.
     bool IterateTS_Async(unsigned int iterTS);
 
+    // CUDA-Graph chunked stepping (device-side numTS, used by IterateTS_Async
+    // and true multi-stream dynamic batching in MemBatchRunner).
+    bool InitStepGraph(unsigned int chunk_steps = 100);
+    bool LaunchStepChunk(unsigned int steps);
+    void DestroyStepGraph();
+    bool HasStepGraph() const { return m_step_graph_ready; }
+    unsigned int GetGraphChunkSteps() const { return m_graph_chunk_steps; }
+
     // ── Field accessors (for processing / extension fallback) ────────────
     // These do synchronous single-element GPU↔CPU transfers; use sparingly.
     virtual FDTD_FLOAT GetVolt(unsigned int n, unsigned int x,
@@ -180,4 +188,14 @@ protected:
     unsigned int     m_ts_callback_interval = 1;
     CUDAEnergyMonitor* m_energy_monitor = nullptr;
     bool m_field_cache = false;
+
+    // Single-sim CUDA Graph state
+    uint32_t*       d_numTS            = nullptr;
+    cudaGraph_t     m_one_step_graph   = nullptr;
+    cudaGraphExec_t m_one_step_exec    = nullptr;
+    cudaGraph_t     m_chunk_graph      = nullptr;
+    cudaGraphExec_t m_chunk_exec       = nullptr;
+    unsigned int    m_graph_chunk_steps = 0;
+    bool            m_step_graph_ready = false;
+    bool            m_step_graph_failed = false;
 };

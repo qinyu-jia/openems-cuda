@@ -20,6 +20,7 @@ public:
 
     // Allow fused batch runner to redirect launches onto a shared stream.
     void SetStream(cudaStream_t s) { m_stream = s; }
+    unsigned int GetCount() const { return m_count; }
 
 protected:
     Operator_Ext_LumpedRLC* m_Op_Ext_RLC;

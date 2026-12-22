@@ -35,6 +35,7 @@ public:
     void SetStream(cudaStream_t s) { m_stream = s; }
 
     float GetThreshold() const { return m_threshold; }
+    unsigned int GetCheckInterval() const { return m_check_interval; }
     unsigned int GetMinStopTimestep() const { return m_min_stop_ts; }
     void SetMinStopTimestep(unsigned int ts) { m_min_stop_ts = ts; }
 

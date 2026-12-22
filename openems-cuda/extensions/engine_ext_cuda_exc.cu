@@ -83,6 +83,40 @@ __global__ void excitation_current_kernel(
     curr[flat] += amp[tid] * signal[exc_pos];
 }
 
+__global__ void excitation_field_device_ts_kernel(
+    float*                __restrict__ field,
+    const float*          __restrict__ signal,
+    const unsigned int*   __restrict__ idx0,
+    const unsigned int*   __restrict__ idx1,
+    const unsigned int*   __restrict__ idx2,
+    const unsigned short* __restrict__ dir,
+    const float*          __restrict__ amp,
+    const unsigned int*   __restrict__ delay,
+    unsigned int          count,
+    unsigned int          length,
+    int                   period_cfg,
+    const uint32_t*       __restrict__ d_numTS,
+    uint32_t Nx, uint32_t Ny, uint32_t Nz)
+{
+    const unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= count) return;
+
+    int numTS = (int)(*d_numTS);
+    int p = (period_cfg > 0) ? period_cfg : (numTS + 1);
+    int exc_pos = numTS - (int)delay[tid];
+    exc_pos *= (exc_pos > 0);
+    exc_pos %= p;
+    exc_pos *= (exc_pos < (int)length);
+
+    unsigned int n = dir[tid];
+    unsigned int i = idx0[tid], j = idx1[tid], k = idx2[tid];
+    size_t flat = (size_t)n * Nx * Ny * Nz
+                + (size_t)i * Ny * Nz
+                + (size_t)j * Nz + k;
+
+    field[flat] += amp[tid] * signal[exc_pos];
+}
+
 // ── Helper ────────────────────────────────────────────────────────────────────
 
 template <typename T>
@@ -202,5 +236,35 @@ void Engine_Ext_CUDA_Exc::Apply2Current()
         d_curr_idx0, d_curr_idx1, d_curr_idx2,
         d_curr_dir, d_curr_amp, d_curr_delay,
         m_curr_count, m_sig_length, p, numTS,
+        m_Nx, m_Ny, m_Nz);
+}
+
+void Engine_Ext_CUDA_Exc::Apply2VoltagesDevice(const uint32_t* d_numTS)
+{
+    if (m_volt_count == 0) return;
+    unsigned int b = (m_volt_count <= 32) ? 32u : (m_volt_count <= 64 ? 64u : 256u);
+    dim3 block(b);
+    dim3 grid((m_volt_count + b - 1) / b);
+    excitation_field_device_ts_kernel<<<grid, block, 0, m_stream>>>(
+        m_EngCUDA->GetVoltDevPtr(),
+        d_volt_signal,
+        d_volt_idx0, d_volt_idx1, d_volt_idx2,
+        d_volt_dir, d_volt_amp, d_volt_delay,
+        m_volt_count, m_sig_length, m_period, d_numTS,
+        m_Nx, m_Ny, m_Nz);
+}
+
+void Engine_Ext_CUDA_Exc::Apply2CurrentDevice(const uint32_t* d_numTS)
+{
+    if (m_curr_count == 0) return;
+    unsigned int b = (m_curr_count <= 32) ? 32u : (m_curr_count <= 64 ? 64u : 256u);
+    dim3 block(b);
+    dim3 grid((m_curr_count + b - 1) / b);
+    excitation_field_device_ts_kernel<<<grid, block, 0, m_stream>>>(
+        m_EngCUDA->GetCurrDevPtr(),
+        d_curr_signal,
+        d_curr_idx0, d_curr_idx1, d_curr_idx2,
+        d_curr_dir, d_curr_amp, d_curr_delay,
+        m_curr_count, m_sig_length, m_period, d_numTS,
         m_Nx, m_Ny, m_Nz);
 }
